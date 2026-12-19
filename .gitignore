@@ -1,0 +1,25 @@
+node_modules/
+dist/
+coverage/
+.factory/.setup-state.json
+.factory/sandbox/command-cache/
+*.tsbuildinfo
+runner/dist/
+.bsf-rule-check/
+dashboard/.next/
+dashboard/out/
+dashboard/public/sandbox-runtime.js
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local working notes. Kept on this machine, never published.
+HANDOFF.md
+
+# Isolated working copies for parallel background agents. Never published.
+.claude/
+
+# Saved lint and test output. Never published.
+eslint.out
+.vitest/

@@ -1,0 +1,345 @@
+import type { PausedInfo, Problem, PromiseAnswer } from "@bsf/shared";
+/**
+ * Purpose:
+ *   TypeScript data models for the JSON documents stored on `refs/factory/data` and in `.factory/`
+ *   that the dashboard reads, matching `/schema`.
+ *
+ * Key terms:
+ *   - Pipeline (`Pipeline`): Track a request runs on (`"product_work"`, `"gardening"`, `"hardening"`, `"definition"`, `"conflict"`).
+ *   - Request kind (`RequestKindName`): Chosen dashboard request kind (`"feature"`, `"bug"`, `"harden"`, `"tidy"`).
+ *   - Live file (`LiveFile`): Active run progress record (`live/<runId>.json` on `refs/factory/data`).
+ *   - Ledger (`LedgerFile` / `LedgerOpenItem`): Queue and status summary (`ledger.json`), including `requeues` and `last_error`.
+ *
+ * Exports:
+ *   - `Pipeline`, `Harness`, `RequestKindName`, `IndexFile`, `LedgerFile`, `LedgerOpenItem`, `LiveFile`, `RunFile`, `WorkItemDoc`, and related records.
+ */
+
+export type Pipeline = "product_work" | "gardening" | "hardening" | "definition" | "conflict";
+export type Harness = "claude-code" | "cursor-cli" | "kilo-code" | "pi" | "hermes-agent";
+export type RequestKindName = "feature" | "bug" | "harden" | "tidy";
+
+export interface IndexFile {
+  readonly schema: string;
+  readonly updated_at: string;
+  readonly metrics: {
+    readonly window_days: number;
+    readonly runs: number;
+    readonly merged?: number;
+    readonly escalated?: number;
+    readonly automation_rate?: number;
+    readonly revert_rate?: number;
+    readonly cycle_time_p50_sec?: number;
+    readonly cycle_time_p90_sec?: number;
+    /** Null means no merged PR in the window recorded a count — not zero. */
+    readonly human_interactions_per_pr?: number | null;
+    readonly spend_usd?: number;
+    readonly budget_usd?: number;
+    readonly actions_minutes?: number;
+    readonly actions_minutes_limit?: number | null;
+    readonly by_pipeline?: Readonly<Record<string, PipelineMetrics>>;
+    /** Hardening stops after `limit` finished runs in a row with no merged change; `streak` is how many there are now. */
+    readonly hardening_breaker?: HardeningBreaker;
+  };
+  readonly daily?: readonly DailyPoint[];
+  readonly recent_runs?: readonly string[];
+}
+
+export interface HardeningBreaker {
+  readonly tripped: boolean;
+  readonly streak: number;
+  readonly limit: number;
+}
+
+/** Why the factory is holding a request, and the one action that clears it (schema/work-item.json `blocked`). */
+export interface Blocked {
+  readonly kind: "settings" | "person" | "base_red" | "budget" | "other";
+  /** Who can clear it. Absent on a block written before the failure explainer. */
+  readonly who?: "factory" | "builder" | "you" | "account" | "wait";
+  readonly reason: string;
+  readonly action: string;
+  readonly since: string;
+  readonly ref?: string | null;
+}
+
+/** A cause that stops every request in the repo (`blocks/repo.json` on the data ref). */
+export interface RepoBlock {
+  readonly reason: string;
+  readonly action: string;
+  readonly who: "factory" | "builder" | "you" | "account" | "wait";
+  readonly since: string;
+  readonly run: string;
+  readonly ref?: string | null;
+}
+
+export interface PipelineMetrics {
+  readonly runs?: number;
+  readonly merged?: number;
+  readonly spend_usd?: number;
+  readonly actions_minutes?: number;
+  readonly revert_rate?: number;
+  readonly paused?: boolean;
+}
+
+export interface DailyPoint {
+  readonly date: string;
+  readonly runs?: number;
+  readonly merged?: number;
+  readonly spend_usd?: number;
+  readonly actions_minutes?: number;
+}
+
+export interface LedgerFile {
+  readonly schema: string;
+  readonly updated_at: string;
+  readonly open: readonly LedgerOpenItem[];
+  readonly recent: readonly LedgerRecentItem[];
+  readonly merge_queue: readonly MergeQueueItem[];
+}
+
+export interface LedgerOpenItem {
+  readonly work_item: string;
+  readonly pipeline: Pipeline;
+  readonly request_kind?: RequestKindName;
+  readonly status: string;
+  readonly fingerprint?: string;
+  readonly pr?: number | null;
+  readonly priority?: "high" | "normal";
+  /** When the request was first opened. A retried request keeps this, so it is not when the current attempt began. */
+  readonly created_at?: string;
+  /** When the request last changed: for a running, queued or waiting request, when it entered that state. */
+  readonly updated_at?: string;
+  /** The issue or PR it came from, as `#N`. */
+  readonly source_ref?: string | null;
+  readonly fixes?: readonly string[];
+  readonly requeues?: number;
+  readonly last_error?: string | null;
+  /** Set while the factory holds the item; the work item file carries it too. */
+  readonly blocked?: Blocked;
+  /** Set while the item waits for a usage limit to reset (its status then reads `paused`). */
+  readonly paused?: PausedInfo;
+}
+
+export interface LedgerRecentItem {
+  readonly work_item: string;
+  readonly status: string;
+  readonly merged_at?: string;
+  readonly pr?: number | null;
+}
+
+export interface MergeQueueItem {
+  readonly pr: number;
+  readonly eligible_at: string;
+  readonly pipeline?: Pipeline;
+  readonly work_item?: string;
+}
+
+/** The named moments of a run, in the order they usually come. The run's writer sets one at every hand-off. */
+export type PhaseName =
+  | "waiting_for_runner"
+  | "starting_up"
+  | "working"
+  | "handing_over"
+  | "waiting_on_checks"
+  | "waiting_on_person"
+  | "paused"
+  | "blocked"
+  | "done";
+
+/** The phase a live run is in now (`live/<run>.json`). */
+export interface LivePhase {
+  readonly name: PhaseName;
+  /** When the run entered it. Elapsed time is measured from here. */
+  readonly since: string;
+  /** For `paused`: when the pause ends. */
+  readonly until?: string;
+  /** The station that follows, when the writer knows it. */
+  readonly next?: string;
+}
+
+/** One phase a finished run went through (`RunFile.phases`). `ended_at` is null for the last one if the run ended in it. */
+export interface RunPhase {
+  readonly name: PhaseName;
+  readonly at: string;
+  readonly ended_at: string | null;
+}
+
+export interface LiveFile {
+  readonly schema: string;
+  readonly run: string;
+  readonly work_item: string;
+  readonly pipeline: Pipeline;
+  readonly step: "starting" | "sandbox" | "build" | "check" | "talk" | "triage" | "brainstorm" | "spec" | "builder" | "verifier" | "briefer" | "hardener" | "scorer" | "gate" | "merge";
+  readonly gate?: "static" | "verification" | null;
+  readonly attempt?: number;
+  readonly of?: number;
+  readonly started_at: string;
+  readonly cost_usd_so_far?: number;
+  /** The phase of the run (an object), or older records' free text inside the step. */
+  readonly phase?: LivePhase | string | null;
+  /** The sandbox sub-step (install, build, seed) inside a step; was `phase` before 0.9. */
+  readonly detail?: string | null;
+  /** Last sign of life from the runner. */
+  readonly heartbeat_at?: string;
+  readonly updated_at?: string;
+  /** The Actions run carrying it. */
+  readonly actions_run?: number;
+  /** The runner's own live document this record was read from (see `lib/live.ts`). */
+  readonly feed?: import("@bsf/shared").LiveDoc;
+}
+
+export interface RunProofMedia {
+  readonly name: string;
+  readonly kind: "video" | "image" | "text" | "json" | "svg" | "cast" | "jsx";
+  readonly path: string;
+  readonly role: "builder" | "verifier" | "presenter";
+  readonly caption?: string;
+}
+
+export interface RunAttemptRecord {
+  readonly attempt: number;
+  readonly candidate?: "A" | "B";
+  readonly builder_report: string;
+  readonly builder_complete: boolean;
+  readonly owner_setup_needed?: string | null;
+  readonly verifier_verdict: "pass" | "fail" | "blocked" | "skip";
+  readonly verifier_breakdown: string;
+  readonly media: readonly RunProofMedia[];
+  readonly cost_usd: number;
+  readonly duration_sec: number;
+}
+
+export interface RunFile {
+  readonly schema: string;
+  readonly id: string;
+  readonly work_item: string;
+  readonly pipeline: Pipeline;
+  readonly actor: { readonly kind: "agent" | "human"; readonly harness?: Harness; readonly login?: string };
+  readonly started_at: string;
+  readonly ended_at: string;
+  readonly duration_sec?: number;
+  readonly outcome: string;
+  readonly pr?: number | null;
+  readonly steps: readonly RunStep[];
+  readonly gates: readonly RunGate[];
+  readonly attempts?: readonly RunAttemptRecord[];
+  readonly media_commit_sha?: string | null;
+  readonly artifacts?: {
+    readonly stored?: readonly { readonly kind: string; readonly path: string; readonly caption?: string; readonly expires_at?: string }[];
+    readonly expiring?: readonly { readonly kind: string; readonly artifact_id: number; readonly expires_at?: string }[];
+  };
+  readonly cost_usd: number;
+  readonly escalated?: boolean;
+  readonly summary?: string;
+  /** Time spent in each named phase, in order. */
+  readonly phases?: readonly RunPhase[];
+  /** Paths on the data ref of what each step showed while it ran. */
+  readonly activity?: readonly string[];
+  /** The conversation that led to this build. Its spend is in the named runs, not in this run's cost. */
+  readonly conversation?: { readonly runs: readonly string[]; readonly cost_usd: number; readonly duration_sec?: number };
+}
+
+/** Everything one step showed while it ran (`activity/<actions run>/…`, runner/src/commands/live.ts). */
+export interface ActivityDoc {
+  readonly schema: "activity/1";
+  readonly actions_run: number;
+  readonly role: string;
+  readonly attempt: number;
+  readonly work_item: string | null;
+  readonly check_id: number | null;
+  readonly run_url: string | null;
+  readonly started_at: string;
+  readonly ended_at: string;
+  readonly finished: "success" | "neutral" | null;
+  readonly spent_usd: number | null;
+  readonly lines: readonly { readonly at: string; readonly kind: "tool" | "say" | "result" | "error" | "done" | "phase"; readonly text: string; readonly tool?: string }[];
+}
+
+export interface RunStep {
+  readonly role: string;
+  readonly model?: string;
+  readonly attempt?: number;
+  readonly duration_sec?: number;
+  readonly tokens?: { readonly in: number; readonly out: number; readonly cached?: number };
+  readonly cost_usd?: number;
+  readonly transcript?: string | null;
+  readonly exit?: "ok" | "error" | "timeout" | "refused";
+}
+
+export interface RunGate {
+  readonly gate: "static" | "verification" | "agent";
+  readonly attempt: number;
+  readonly commit?: string;
+  readonly result: "pass" | "fail" | "skipped";
+  readonly failures?: readonly { readonly rule: string; readonly file?: string; readonly line?: number; readonly message?: string }[];
+  readonly coverage?: { readonly diff_pct?: number; readonly total_pct?: number };
+}
+
+export interface BaselinesFile {
+  readonly schema: string;
+  readonly rules: Readonly<Record<string, {
+    readonly count: number;
+    /** The count when the rule was first recorded, so progress can be shown. */
+    readonly initial?: number;
+    readonly recorded_at?: string;
+    readonly retired?: boolean;
+    readonly native?: string;
+    readonly by_file?: Readonly<Record<string, number>>;
+  }>>;
+}
+
+export interface CoverageFile {
+  readonly schema: string;
+  readonly high_pct: number;
+  readonly floor_pct: number;
+  readonly tolerance_pts: number;
+  readonly diff_min_pct: number;
+  readonly skips: { readonly count: number; readonly cap: number };
+}
+
+/** A role's report as the runner stores it: which files it kept, and where. */
+export interface StoredRoleReport {
+  readonly role: string;
+  readonly attempt: number;
+  readonly media_prefix: string;
+  readonly stored_at?: string;
+  readonly report: {
+    /** The lines a person reads first; written by the builder, hardener or briefer. */
+    readonly summary?: readonly string[];
+    /** The answer to each promise the role was given. */
+    readonly answers?: readonly PromiseAnswer[];
+    /** Anything wrong or not done, from any role; each says whether it blocks the change. */
+    readonly problems?: readonly Problem[];
+    readonly blocks?: readonly (
+      | { readonly type: "file"; readonly file: string; readonly caption: string; readonly poster?: string }
+      | { readonly type: string }
+    )[];
+  };
+  readonly videos?: readonly { readonly file: string; readonly seconds: number | null; readonly bytes: number }[];
+}
+
+/** The part of a work item the request view reads. */
+export interface WorkItemDoc {
+  readonly id: string;
+  readonly created_at: string;
+  readonly pipeline: Pipeline;
+  readonly request_kind?: RequestKindName;
+  readonly title: string;
+  readonly body: string | null;
+  readonly status: string;
+  readonly pr: number | null;
+  readonly parent: string | null;
+  readonly source: { readonly kind: string; readonly ref: string | null; readonly actor: string };
+  readonly goal?: string;
+  readonly success_check?: string;
+  readonly requeues?: number;
+  readonly last_error?: string | null;
+  readonly triage_reason?: string | null;
+  readonly blocked?: Blocked;
+  readonly paused?: PausedInfo;
+  readonly updated_at?: string;
+  /** Why the factory parked this request, what ends the wait, and since when (written when it decides). */
+  readonly waiting?: { readonly state: string; readonly for: string; readonly ends_when: string; readonly since: string; readonly acting?: true };
+  readonly build_anyway?: boolean;
+  /** Evidence runs the item's findings came from; never its own runs. */
+  readonly found_in?: readonly string[];
+}

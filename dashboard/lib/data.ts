@@ -1,0 +1,559 @@
+"use client";
+
+import type { ChatDoc, LiveDoc, RunDoc, StateDoc, WorkItemDoc as ItemDoc } from "@bsf/shared";
+import type { BudgetFile } from "./spend";
+import { isFactoryHealthIssue } from "./view";
+import { verdictOf } from "./truth";
+import { reportsFromRun, workItemFromItem } from "./from-state";
+import { FACTORY_YAML } from "./settings";
+
+import { questionFrom, type Waiting } from "./questions";
+import { readFirstRequest, type FirstRequest } from "./request";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { Summary } from "./talk";
+import { GitHubClient, GitHubHttpError, type Auth, type PullSummary, type IssueSummary, type PullDetail, type PullFile, type CheckRunSummary, type WorkflowSummary, type WorkflowRunSummary } from "./github";
+import type { IssueComment } from "./questions";
+import { demoFetch, isDemo } from "./demo";
+import { BACKOFF_MS, createPoller, type PollOutcome } from "./poller";
+import { parseGuardrailList, type GuardrailEntry } from "./guardrails";
+import type { ActivityDoc, RunFile, BaselinesFile, CoverageFile, StoredRoleReport, WorkItemDoc } from "./types";
+
+/**
+ * Reading the factory's records, with the refresh rates the spec asks for:
+ * the index every 60s, the ledger every 15s on the pages that show open work,
+ * and the live status files every 5s.
+ *
+ * Polling stops when the tab is hidden. A dashboard left open on a second
+ * monitor should not spend the user's rate limit all day.
+ */
+
+export type Loaded<T> =
+  | { readonly state: "loading" }
+  | { readonly state: "ready"; readonly data: T; readonly at: Date }
+  | { readonly state: "error"; readonly error: string; readonly retry: () => void };
+
+export function useClient(auth: Auth | null): GitHubClient | null {
+  const [client, setClient] = useState<GitHubClient | null>(null);
+  // The two fields rather than the object: a caller that rebuilds an equal
+  // `auth` on every render would otherwise make a new client each time, and
+  // every poller downstream would restart.
+  const token = auth?.token ?? null;
+  const repo = auth?.repo ?? null;
+  useEffect(() => {
+    // Demo mode hands the same client a stand-in for GitHub, so every page runs its real code.
+    setClient(
+      token === null || repo === null
+        ? null
+        : new GitHubClient({ token, repo }, isDemo(token, repo) ? demoFetch(Date.now, repo) : undefined),
+    );
+  }, [token, repo]);
+  return client;
+}
+
+function useVisible(): boolean {
+  const [visible, setVisible] = useState(true);
+  useEffect(() => {
+    const onChange = (): void => setVisible(!document.hidden);
+    onChange();
+    document.addEventListener("visibilitychange", onChange);
+    return () => document.removeEventListener("visibilitychange", onChange);
+  }, []);
+  return visible;
+}
+
+/** How a poll reads its answers. */
+export interface PollOptions<T> {
+  /** True when the record is over for good, so nobody needs to ask again. */
+  readonly isFinished?: (data: T) => boolean;
+  /** The waits after nothing was found, shortest first. See BACKOFF_MS. */
+  readonly schedule?: readonly number[];
+}
+
+export function usePolled<T>(
+  load: (() => Promise<T>) | null,
+  everyMs: number,
+  deps: readonly unknown[] = [],
+  options?: PollOptions<T>,
+): Loaded<T> {
+  const [result, setResult] = useState<Loaded<T>>({ state: "loading" });
+  const visible = useVisible();
+  const tick = useRef(0);
+  // `load` is a new closure on every render. Keeping it in a ref, and keying
+  // the effect on the caller's `deps` instead, stops each result from starting
+  // the next request. Each call site lists what its `load` depends on.
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+  const hasLoad = load !== null;
+
+  const run = useCallback(async (): Promise<PollOutcome> => {
+    const current = loadRef.current;
+    if (current === null) return "finished";
+    const mine = ++tick.current;
+    try {
+      const data = await current();
+      if (tick.current === mine) setResult({ state: "ready", data, at: new Date() });
+      if (data !== null && data !== undefined && optionsRef.current?.isFinished?.(data) === true) return "finished";
+      // An answer of "nothing there" is slowed down by the poller, not asked again at full speed.
+      return data === null || data === undefined ? "missing" : "found";
+    } catch (err) {
+      if (tick.current !== mine) return "failed";
+      const message =
+        err instanceof GitHubHttpError ? err.human : ((err as Error).message ?? "Something went wrong.");
+      setResult({ state: "error", error: message, retry: () => void run() });
+      return "failed";
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [...deps]);
+
+  useEffect(() => {
+    if (!hasLoad) {
+      tick.current += 1;
+      setResult({ state: "loading" });
+      return;
+    }
+    if (!visible) {
+      void run();
+      return;
+    }
+    const poller = createPoller(run, everyMs, optionsRef.current?.schedule ?? BACKOFF_MS);
+    poller.start();
+    return () => poller.stop();
+  }, [run, everyMs, visible, hasLoad]);
+
+  return result;
+}
+
+export function useBudget(client: GitHubClient | null, version = 0): Loaded<BudgetFile | null> {
+  const load = client === null ? null : () => client.fileFromRef<BudgetFile>("budget.json");
+  return usePolled(load, 60_000, [client?.repo, version]);
+}
+
+/** When the factory last refreshed its own price list (`prices.json` on the data ref). Null until the first daily refresh. */
+export function usePriceList(client: GitHubClient | null, version = 0): Loaded<{ readonly fetched_at?: string } | null> {
+  const load = client === null ? null : () => client.fileFromRef<{ fetched_at?: string }>("prices.json");
+  return usePolled(load, 10 * 60_000, [client?.repo, version]);
+}
+
+export function useGuardrails(client: GitHubClient | null): Loaded<{
+  /** The list, or null when the repository has none yet. */
+  readonly list: readonly GuardrailEntry[] | null;
+  readonly baselines: BaselinesFile | null;
+  readonly coverage: CoverageFile | null;
+}> {
+  const load =
+    client === null
+      ? null
+      : async () => {
+          // The list, the old cases and the coverage floor are files in the repo, changed by reviewed PRs.
+          const [listFile, baselines, coverage] = await Promise.all([
+            client.textFromRepo(".factory/guardrails/guardrails.yaml"),
+            client.fileFromRepo<BaselinesFile>(".factory/guardrails/baselines.json"),
+            client.fileFromRepo<CoverageFile>(".factory/guardrails/coverage.json"),
+          ]);
+          return { list: parseGuardrailList(listFile?.text ?? null), baselines, coverage };
+        };
+  return usePolled(load, 60_000, [client?.repo]);
+}
+
+/** What each step of a finished run showed. The files never change once written. */
+export function useActivity(client: GitHubClient | null, paths: readonly string[]): Loaded<readonly ActivityDoc[]> {
+  const load =
+    client === null
+      ? null
+      : async () => {
+          const found = await Promise.all(paths.map((p) => client.fileFromRef<ActivityDoc>(p)));
+          return found.filter((d): d is ActivityDoc => d !== null && d.schema === "activity/1");
+        };
+  return usePolled(load, 3_600_000, [client?.repo, paths.join("|")]);
+}
+
+export function useRun(client: GitHubClient | null, id: string | null): Loaded<RunFile | null> {
+  const load =
+    client === null || id === null ? null : () => client.fileFromRef<RunFile>(`runs/${id}.json`);
+  return usePolled(load, 60_000, [client?.repo, id]);
+}
+
+/** The newest finished run of a request, read from `state.json` and `runs/<id>.json`; null when it has none. */
+async function latestRunOf(client: GitHubClient, workItem: string): Promise<RunDoc | null> {
+  const state = await client.fileFromRef<StateDoc>("state.json").catch(() => null);
+  const summary = state?.recent_runs.find((r) => r.work_item === workItem && r.outcome !== "running");
+  return summary === undefined ? null : await client.fileFromRef<RunDoc>(`runs/${summary.id}.json`).catch(() => null);
+}
+
+/** What the verifier kept as proof for a work item, from its newest finished run: screenshots, recordings, notes. */
+export function useVerifierReport(client: GitHubClient | null, workItem: string | null): Loaded<StoredRoleReport | null> {
+  const load =
+    client === null || workItem === null
+      ? null
+      : async () => reportsFromRun(await latestRunOf(client, workItem)).find((r) => r.role === "verifier")?.report ?? null;
+  return usePolled(load, 60_000, [client?.repo, workItem]);
+}
+
+/**
+ * Every report with proof for a request: the verifier's, then the builder's. The dashboard plays each
+ * one's recordings, because GitHub only plays videos uploaded to it and the PR shows a poster.
+ *
+ * client: the signed-in GitHub client, or null before sign-in.
+ * workItem: the request's id, or null when it has none.
+ */
+export function useProofReports(client: GitHubClient | null, workItem: string | null): Loaded<readonly { readonly role: string; readonly report: StoredRoleReport }[]> {
+  const load =
+    client === null || workItem === null
+      ? null
+      : async () => reportsFromRun(await latestRunOf(client, workItem));
+  return usePolled(load, 60_000, [client?.repo, workItem]);
+}
+
+/**
+ * The failing verifier lines for a set of requests, keyed by work item id.
+ *
+ * Reads each request's newest finished run and keeps only the lines the verifier marked FAIL
+ * (see `verdictOf`). A request with no failing line is simply absent. Null load, so no read at
+ * all, when `ids` is empty.
+ *
+ * client: the signed-in GitHub client, or null before sign-in.
+ * ids: work items to read, usually in-review requests whose pull request is still a draft.
+ */
+export function useVerdicts(client: GitHubClient | null, ids: readonly string[]): Loaded<Readonly<Record<string, readonly string[]>>> {
+  const key = ids.join(",");
+  const load =
+    client === null || ids.length === 0
+      ? null
+      : async () => {
+          const reports = await Promise.all(ids.map(async (id) => [id, reportsFromRun(await latestRunOf(client, id)).find((r) => r.role === "verifier")?.report ?? null] as const));
+          return Object.fromEntries(reports.flatMap(([id, r]) => {
+            const failures = verdictOf(r).failures;
+            return failures.length === 0 ? [] : [[id, failures] as const];
+          }));
+        };
+  return usePolled(load, 60_000, [client?.repo, key]);
+}
+
+/** What the factory asked, for each item waiting on an answer. Keyed by issue number. */
+export function useQuestions(
+  client: GitHubClient | null,
+  waiting: readonly Waiting[],
+): Loaded<Readonly<Record<number, string | null>>> {
+  const issues = waiting.flatMap((w) => (w.issue === null ? [] : [w.issue]));
+  const load =
+    client === null || issues.length === 0
+      ? null
+      : async () => {
+          const entries = await Promise.all(
+            issues.map(async (n) => [n, questionFrom(await client.issueComments(n))] as const),
+          );
+          return Object.fromEntries(entries);
+        };
+  return usePolled(load, 30_000, [client?.repo, issues.join(",")]);
+}
+
+/** The first request setup left, offered only while the factory has done nothing yet. */
+export function useFirstRequest(client: GitHubClient | null, empty: boolean): Loaded<FirstRequest | null> {
+  const load =
+    client === null || !empty
+      ? null
+      : async () => readFirstRequest(await client.fileFromRepo<unknown>(".factory/first-request.json"));
+  return usePolled(load, 120_000, [client?.repo, empty]);
+}
+
+/** The factory's settings, as the Factory page's controls read them. Bump `version` to read again after a change. */
+export function useFactorySettings(client: GitHubClient | null, version = 0): Loaded<string | null> {
+  const load = client === null ? null : async () => (await client.textFromRepo(FACTORY_YAML))?.text ?? null;
+  return usePolled(load, 120_000, [client?.repo, version]);
+}
+
+/** Who the factory acts for: everyone with write access. Null when the token cannot list them. */
+export function useWriters(client: GitHubClient | null): Loaded<readonly { login: string; role: string }[] | null> {
+  const load =
+    client === null
+      ? null
+      : async () => {
+          try { return await client.writers(); } catch { return null; }
+        };
+  return usePolled(load, 300_000, [client?.repo]);
+}
+
+/**
+ * The conversation the factory has been having about a request.
+ *
+ * Shown in the dashboard so answering is a reply in a thread rather than
+ * typing into a box with no idea what was already said. The log lives on the
+ * data ref; a request that was never asked about has none, and that is not an
+ * error — it just means this is the first thing anybody said.
+ */
+export interface BrainstormFile {
+  readonly work_item: string;
+  readonly turns: readonly { readonly at: string; readonly who: "factory" | "person"; readonly text: string }[];
+  readonly understood: string | null;
+  readonly open: readonly string[];
+  readonly closed_at?: string;
+  /** The job holding the conversation open, and when it last said so. */
+  readonly holder?: string;
+  readonly heartbeat_at?: string;
+  readonly issue?: number;
+  readonly state?: "writing" | "waiting" | "parking" | "parked" | "agreed" | "stopped";
+  /** Every version of what the factory proposed to build, oldest first. */
+  readonly summaries?: readonly Summary[];
+  readonly agreed?: { readonly version: number; readonly by: string; readonly at: string };
+  readonly spent_usd?: number;
+}
+
+/**
+ * How long a heartbeat is worth trusting. The holder refreshes it on every
+ * poll, so a gap this long means that job is gone rather than busy.
+ * HEARTBEAT_STALE_MS in the runner, kept the same here on purpose.
+ */
+const HEARTBEAT_STALE_MS = 90_000;
+
+/**
+ * Is a job listening right now?
+ *
+ * The difference the person feels. Live, their reply is answered in seconds by
+ * the session that asked the question. Not live, their comment starts a run,
+ * which takes minutes to wake up. Those are two different experiences and the
+ * interface has no business showing them the same way.
+ */
+export function conversationLive(b: BrainstormFile | null, now: Date = new Date()): boolean {
+  if (b === null || b.closed_at !== undefined) return false;
+  if (b.holder === undefined || b.heartbeat_at === undefined) return false;
+  const beat = Date.parse(b.heartbeat_at);
+  if (Number.isNaN(beat)) return false;
+  // A heartbeat from the future is a clock disagreement, not liveness.
+  return beat <= now.getTime() + 5_000 && now.getTime() - beat < HEARTBEAT_STALE_MS;
+}
+
+export function useBrainstorm(client: GitHubClient | null, workItem: string | null, version = 0): Loaded<BrainstormFile | null> {
+  const load =
+    client === null || workItem === null
+      ? null
+      : () => client.fileFromRef<BrainstormFile>(`brainstorms/${workItem}.json`);
+  // Faster than the other polls: while a conversation is live the person is
+  // sitting there waiting for a reply, and thirty seconds of nothing reads as
+  // broken even when the answer arrived in five.
+  // A conversation that has been closed is over: stop asking for it. Nothing found backs off, but never
+  // past 30 seconds, because the first question can land at any moment.
+  return usePolled(load, 5_000, [client?.repo, workItem, version], {
+    isFinished: (b) => b !== null && b.closed_at !== undefined,
+    schedule: [3_000, 10_000, 30_000],
+  });
+}
+
+
+/**
+ * The comments of an issue being talked on, asked for every two seconds with
+ * the last ETag so an unchanged issue costs nothing. Slower once nothing there
+ * is expected to move.
+ *
+ * @param live - True while the conversation is open.
+ */
+export function useTalkComments(client: GitHubClient | null, n: number | null, live: boolean, version = 0): Loaded<readonly IssueComment[]> {
+  const seen = useRef<{ key: string; etag: string | null; comments: readonly IssueComment[] } | null>(null);
+  const load =
+    client === null || n === null
+      ? null
+      : async (): Promise<readonly IssueComment[]> => {
+          const key = `${client.repo}#${n}`;
+          const have = seen.current?.key === key ? seen.current : null;
+          const r = await client.issueCommentsSince(n, have?.etag ?? null);
+          if (r.unchanged) return have?.comments ?? [];
+          seen.current = { key, etag: r.etag, comments: r.comments };
+          return r.comments;
+        };
+  return usePolled(load, live ? 2_000 : 20_000, [client?.repo, n, version]);
+}
+
+/** Whether the signed-in person may steer the factory here. */
+export function useCanWrite(client: GitHubClient | null): Loaded<boolean> {
+  const load = client === null ? null : () => client.canWrite();
+  return usePolled(load, 600_000, [client?.repo]);
+}
+
+/* ------------------------------------------------------------------ GitHub's side of the factory */
+
+/** Open pull requests. Bump `version` after an action to read again straight away. */
+export function usePulls(client: GitHubClient | null, version = 0): Loaded<readonly PullSummary[]> {
+  const load = client === null ? null : () => client.pulls("open");
+  return usePolled(load, 30_000, [client?.repo, version]);
+}
+
+/** Open issues, without the pull requests GitHub lists among them. */
+/** Open issues that are requests: the factory's own health issues are left out (see useHealthIssues). */
+export function useIssues(client: GitHubClient | null, version = 0): Loaded<readonly IssueSummary[]> {
+  const load = client === null ? null : async () => (await client.issues()).filter((i) => i.pull_request === undefined && !isFactoryHealthIssue(i));
+  return usePolled(load, 30_000, [client?.repo, version]);
+}
+
+/** Issues about the factory's own health: workflow failures filed by gh-aw and factory_health items. */
+export function useHealthIssues(client: GitHubClient | null, version = 0): Loaded<readonly IssueSummary[]> {
+  const load = client === null ? null : async () => (await client.issues()).filter((i) => i.pull_request === undefined && isFactoryHealthIssue(i));
+  return usePolled(load, 60_000, [client?.repo, version]);
+}
+
+export function usePull(client: GitHubClient | null, n: number | null, version = 0): Loaded<PullDetail | null> {
+  const load =
+    client === null || n === null
+      ? null
+      : async () => {
+          try { return await client.pull(n); } catch (e) { if (e instanceof GitHubHttpError && e.status === 404) return null; throw e; }
+        };
+  return usePolled(load, 30_000, [client?.repo, n, version]);
+}
+
+export function usePullFiles(client: GitHubClient | null, n: number | null, version = 0): Loaded<readonly PullFile[]> {
+  const load = client === null || n === null ? null : () => client.pullFiles(n);
+  return usePolled(load, 120_000, [client?.repo, n, version]);
+}
+
+/** The checks on a commit. Empty rather than an error when the token cannot read checks. */
+export function useCheckRuns(client: GitHubClient | null, sha: string | null): Loaded<readonly CheckRunSummary[]> {
+  const load =
+    client === null || sha === null
+      ? null
+      : async () => {
+          try { return await client.checkRuns(sha); } catch { return []; }
+        };
+  return usePolled(load, 30_000, [client?.repo, sha]);
+}
+
+/** The comments on an issue or pull request, oldest first. */
+export function useIssueComments(client: GitHubClient | null, n: number | null, version = 0): Loaded<readonly IssueComment[]> {
+  const load = client === null || n === null ? null : () => client.issueComments(n);
+  return usePolled(load, 20_000, [client?.repo, n, version]);
+}
+
+/**
+ * Fetches one GitHub issue by number so `/request/?issue=N` renders immediately after submission
+ * even before the repository-wide `useIssues` poll refreshes.
+ *
+ * @param client - Signed-in GitHub client, or `null` before sign-in.
+ * @param n - GitHub issue number, or `null` when the request already has a `wi_...` work item.
+ * @param version - Bumped after user actions.
+ * @returns Loaded `IssueSummary | null`.
+ */
+export function useIssue(client: GitHubClient | null, n: number | null, version = 0): Loaded<IssueSummary | null> {
+  const load = client === null || n === null ? null : () => client.issue(n);
+  return usePolled(load, 15_000, [client?.repo, n, version]);
+}
+
+/** The work item files for a set of ids, keyed by id. A missing file is simply absent. */
+export function useWorkItems(client: GitHubClient | null, ids: readonly string[]): Loaded<Readonly<Record<string, WorkItemDoc>>> {
+  const key = ids.join(",");
+  const load =
+    client === null
+      ? null
+      : async () => {
+          const docs = await Promise.all(ids.map((id) => client.fileFromRef<ItemDoc>(`items/${id}.json`).catch(() => null)));
+          return Object.fromEntries(docs.flatMap((d) => (d === null ? [] : [[d.id, workItemFromItem(d)] as const])));
+        };
+  return usePolled(load, 60_000, [client?.repo, key]);
+}
+
+/** Active v2 live stream documents (`refs/factory/live/*`), polled every 5 seconds. */
+export function useLiveStreams(client: GitHubClient | null, version = 0): Loaded<readonly LiveDoc[]> {
+  const load = client === null ? null : () => client.listLiveStreams();
+  return usePolled(load, 3_000, [client?.repo, version]);
+}
+
+/** Run files for a set of ids, in the order given. */
+export function useRunFiles(client: GitHubClient | null, ids: readonly string[]): Loaded<readonly RunFile[]> {
+  const key = ids.join(",");
+  const load =
+    client === null
+      ? null
+      : async () => {
+          const runs = await Promise.all(ids.map((id) => client.fileFromRef<RunFile>(`runs/${id}.json`).catch(() => null)));
+          return runs.filter((r): r is RunFile => r !== null);
+        };
+  return usePolled(load, 60_000, [client?.repo, key]);
+}
+
+/**
+ * The factory's workflows and their recent runs on GitHub Actions. Null when
+ * the token cannot read Actions, which is a thing to say once on the Factory
+ * page rather than an error on every page.
+ */
+/**
+ * The sentence for a setup run that is still going, or null when setup is idle.
+ *
+ * The job name on the run is that sentence. Several computers at once are
+ * joined, so the briefing says the same thing the setup chat says. A run
+ * whose jobs cannot be read still says that setup is running.
+ *
+ * client: the signed-in GitHub client, or null before sign-in.
+ * runs: recent workflow runs, or null while those are still loading.
+ */
+export function useSetupSentence(client: GitHubClient | null, runs: readonly WorkflowRunSummary[] | null): Loaded<string | null> {
+  const setup = (runs ?? []).find((r) => r.status !== "completed" && /factory-setup/.test(`${r.path ?? ""} ${r.name}`));
+  const load =
+    client === null || runs === null
+      ? null
+      : async () => {
+          if (setup === undefined) return null;
+          try {
+            const jobs = await client.workflowJobs(setup.id);
+            const live = jobs.filter((j) => j.status !== "completed").map((j) => j.name);
+            return live.length > 0 ? live.join(" ") : "Setup is running.";
+          } catch {
+            return "Setup is running.";
+          }
+        };
+  return usePolled(load, 60_000, [client?.repo, setup?.id ?? 0, runs === null ? "loading" : "ready"]);
+}
+
+export function useActions(client: GitHubClient | null, version = 0): Loaded<{
+  readonly workflows: readonly WorkflowSummary[];
+  readonly runs: readonly WorkflowRunSummary[];
+} | null> {
+  const load =
+    client === null
+      ? null
+      : async () => {
+          try {
+            const [workflows, runs] = await Promise.all([client.workflows(), client.workflowRuns()]);
+            return { workflows: workflows.filter((w) => /factory-/.test(w.path)), runs };
+          } catch {
+            return null;
+          }
+        };
+  return usePolled(load, 30_000, [client?.repo, version]);
+}
+
+interface RequestWaiting {
+  readonly status?: string;
+  /** Set while the request waits for a usage limit to reset. */
+  readonly paused?: import("@bsf/shared").PausedInfo;
+  readonly updated_at?: string;
+  /** Why the factory is holding the request, in a sentence, as `items/<id>.json` carries it. */
+  readonly waiting?: string | null;
+}
+
+export function useRequestWaiting(client: GitHubClient | null, workItem: string | null): Loaded<RequestWaiting | null> {
+  const load = client === null || workItem === null ? null : () => client.fileFromRef<RequestWaiting>(`items/${workItem}.json`).catch(() => null);
+  return usePolled(load, 30_000, [client?.repo, workItem]);
+}
+
+/** Single atomic `state.json` poll every 10s (replaces double polling of index + ledger). */
+export function useFactoryState(client: GitHubClient | null, version = 0): Loaded<StateDoc | null> {
+  const load = client === null ? null : () => client.fileFromRef<StateDoc>("state.json").catch(() => null);
+  return usePolled(load, 10_000, [client?.repo, version]);
+}
+
+/** Poll one Chief-of-Staff chat thread (`chats/<chatId>.json`). */
+export function useChatThread(client: GitHubClient | null, chatId: string | null, version = 0): Loaded<ChatDoc | null> {
+  const load = client === null || chatId === null ? null : () => client.fileFromRef<ChatDoc>(`chats/${chatId}.json`).catch(() => null);
+  return usePolled(load, 5_000, [client?.repo, chatId, version]);
+}
+
+/**
+ * Poll an ephemeral live stream (`refs/factory/live/<id>`) at 1.5s (chat) or 4s (work).
+ *
+ * Pass a null `id` whenever nothing is running: the record exists only while a turn or a run is going,
+ * so asking for it at any other time can only find nothing. When it is asked for and not there, the
+ * poll slows down (see BACKOFF_MS).
+ */
+export function useLiveStream(client: GitHubClient | null, id: string | null, fast = false): Loaded<LiveDoc | null> {
+  const load = client === null || id === null ? null : () => client.readLiveStream(id).catch(() => null);
+  return usePolled(load, fast ? 1_500 : 4_000, [client?.repo, id, fast]);
+}

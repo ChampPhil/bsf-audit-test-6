@@ -1,0 +1,106 @@
+{
+  "schema": "settings/1",
+  "settings": [
+    {
+      "id": "monthly_budget",
+      "path": "budget.monthly_usd",
+      "kind": "number",
+      "min": 1,
+      "max": 100000,
+      "unit": "usd",
+      "label": "Monthly budget",
+      "help": "The most the factory spends on models in a month. It only stops work on API-key plans, where the cost is real money. Chat replies count toward it. Runs going at the same time can end a little over it."
+    },
+    {
+      "id": "per_item_budget",
+      "path": "budget.per_item_usd",
+      "kind": "number",
+      "min": 1,
+      "max": 100000,
+      "unit": "usd",
+      "label": "Budget per request",
+      "help": "The most one request may spend on models across its build, verification, and retries. It only stops work on API-key plans, where the cost is real money."
+    },
+    {
+      "id": "product_work_hard_stop_pct",
+      "path": "budget.product_work_hard_stop_pct",
+      "kind": "integer",
+      "unit": "percent",
+      "label": "Product work's grace over budget",
+      "help": "Product work and conflict fixes may spend past the monthly budget, up to this percent of it, since that is work a person is waiting on. Everything else stops at 100%."
+    },
+    {
+      "id": "auto_merge_product_work",
+      "path": "pipelines.product_work.auto_merge",
+      "kind": "boolean",
+      "label": "Merge product work by itself",
+      "help": "Off: a person approves each draft PR. Turn on only when its revert rate gives you reason to."
+    },
+    {
+      "id": "auto_merge_gardening",
+      "path": "pipelines.gardening.auto_merge",
+      "kind": "boolean",
+      "label": "Merge gardening by itself",
+      "help": "Off: a person approves each cleanup PR."
+    },
+    {
+      "id": "auto_merge_hardening",
+      "path": "pipelines.hardening.auto_merge",
+      "kind": "boolean",
+      "label": "Merge hardening by itself",
+      "help": "Off: a person approves each hardening PR."
+    },
+    {
+      "id": "auto_merge_definition_change",
+      "path": "pipelines.definition.auto_merge",
+      "kind": "boolean",
+      "label": "Merge a factory-definition change by itself",
+      "help": "Off: a person approves a change to the factory's own definition."
+    },
+    {
+      "id": "auto_merge_conflict_fix",
+      "path": "pipelines.conflict.auto_merge",
+      "kind": "boolean",
+      "label": "Merge a conflict fix by itself",
+      "help": "Off: a person approves a pull request rebuilt after main moved."
+    },
+    {
+      "id": "model_chief_of_staff",
+      "path": "models.chief_of_staff",
+      "kind": "string",
+      "label": "Chief of Staff model",
+      "help": "Model used for chat replies and PR presentation."
+    },
+    {
+      "id": "model_builder",
+      "path": "models.builder",
+      "kind": "string",
+      "label": "Builder model",
+      "help": "Model used to implement changes and fix defects."
+    },
+    {
+      "id": "model_verifier",
+      "path": "models.verifier",
+      "kind": "string",
+      "label": "Verifier model",
+      "help": "Model used for independent blind verification."
+    },
+    {
+      "id": "model_prose",
+      "path": "models.prose",
+      "kind": "string",
+      "label": "Prose guardrail model",
+      "help": "Model used to evaluate prose guardrails."
+    },
+    {
+      "id": "gardening_hour",
+      "path": "pipelines.gardening.schedule",
+      "kind": "cron_hour",
+      "min": 0,
+      "max": 23,
+      "unit": "utc_hour",
+      "label": "Cleanup time",
+      "help": "The hour (UTC) the nightly cleanup starts. Changing it also changes the schedule in the cleanup workflow."
+    }
+  ]
+}

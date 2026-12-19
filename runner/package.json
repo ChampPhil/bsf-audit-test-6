@@ -1,0 +1,30 @@
+{
+  "name": "@bsf/runner",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "bsf": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "pretest": "npm run build",
+    "bundle": "node scripts/bundle.mjs ../cli/runner"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0",
+    "@bsf/shared": "1.0.0",
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "minimatch": "^11.0.9",
+    "yaml": "^2.6.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.7.2",
+    "vitest": "^5.1.1"
+  }
+}
